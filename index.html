@@ -425,7 +425,9 @@
   // back, and a jump to a different note only counts once it lasts SWITCH_MS,
   // so Auto doesn't hop from the low E to the D string mid-note.
   const NOTE_GAP = 1500;      // ms of no clear pitch before the note counts as finished
-  const SWITCH_MS = 1000;     // ms a new pitch must last before it replaces the held one
+  const SWITCH_MS = 250;      // ms a new pitch must last before it replaces the held one
+  const PLUCK_MS = 60;        // ...or this long when it came with a fresh pluck
+  let env = 0, pluckAt = 0;   // slow loudness envelope; time of the last sudden rise
   let lastF = 0;              // held pitch (Hz) of the note ringing now
   let jumpF = 0, jumpSince = 0;
   const gate = () => 0.02 * Math.pow(0.035, S.sens / 100);   // 0..100 -> 0.02 .. 0.0007
@@ -450,6 +452,9 @@
     let s = 0; for (let i = 0; i < half.length; i++) s += half[i] * half[i];
     const rms = Math.sqrt(s / half.length);
     level = Math.max(rms, level * 0.85);
+    // a pluck: loudness jumps well above where it was a moment ago
+    if (rms >= gate() * 2 && rms > env * 1.8) pluckAt = now;
+    env = env ? env + 0.15 * (rms - env) : rms;
     let f = null;
     if (rms >= gate()) {
       const r = detect(half, actx.sampleRate / 2, 60, 1000);
@@ -470,7 +475,8 @@
         // a different note: only believe it once it has lasted SWITCH_MS
         if (!jumpF || Math.abs(1200 * Math.log2(f / jumpF)) > 100) { jumpF = f; jumpSince = now; }
         else jumpF = f;
-        if (now - jumpSince < SWITCH_MS) { heardAt = now; hold(now); return; }
+        const need = pluckAt >= jumpSince - 150 ? PLUCK_MS : SWITCH_MS;
+        if (now - jumpSince < need) { heardAt = now; hold(now); return; }
         recent.length = 0; cents = null; okSince = 0; lastF = 0; tickedThisNote = false;
       } else jumpF = 0;
     }
