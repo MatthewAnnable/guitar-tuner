@@ -482,16 +482,25 @@
     }
     heardAt = now;
     recent.push(f); if (recent.length > 5) recent.shift();
-    const fm = [...recent].sort((a, b) => a - b)[recent.length >> 1];
+    let fm = [...recent].sort((a, b) => a - b)[recent.length >> 1];
     const tg = targets();
 
     // Auto: the string is chosen when a note starts, then kept while it rings
     if (S.auto && !lastF) {
-      let best = 0, bd = Infinity;
-      tg.forEach((m, i) => { const d = Math.abs(1200 * Math.log2(fm / hzOf(m))); if (d < bd) { bd = d; best = i; } });
+      const near = hz => { let b = 0, bd = Infinity; tg.forEach((m, i) => { const d = Math.abs(1200 * Math.log2(hz / hzOf(m))); if (d < bd) { bd = d; b = i; } }); return [b, bd]; };
+      let [best, bd] = near(fm);
+      // Phone mics barely hear the low E's own pitch (82 Hz), so it often comes in an
+      // octave up, E3, which is 200 cents above the D string. If nothing is close but
+      // half the pitch lands on a string, it's that string's octave.
+      if (bd > 100) {
+        const [b2, d2] = near(fm / 2);
+        if (d2 <= 60) { best = b2; bd = d2; fm /= 2; for (let k = 0; k < recent.length; k++) recent[k] /= 2; }
+      }
       if (bd > 600) { recent.length = 0; return; }   // nowhere near any open string
       if (best !== sel) { sel = best; okSince = 0; drawHead(); }
     }
+    // the chosen string heard an octave up (Auto off, low E) is still that string
+    if (!lastF && Math.abs(1200 * Math.log2(fm / (2 * hzOf(tg[sel])))) < 60) { fm /= 2; for (let k = 0; k < recent.length; k++) recent[k] /= 2; }
     lastF = fm;
     const c = 1200 * Math.log2(fm / hzOf(tg[sel]));
     cents = cents == null || Math.abs(c - cents) > 40 ? c : cents + 0.35 * (c - cents);
