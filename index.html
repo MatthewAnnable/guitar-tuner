@@ -231,6 +231,7 @@
     $('hear').hidden = S.auto;
     tuned.clear(); resetReading();
     drawHead(); updateReset();
+    loadStrings();   // a new tuning or capo needs other recordings
   }
   $('tuning').addEventListener('change', () => { S.tuning = $('tuning').value; sel = 0; save(); applySetup(); });
   $('capo').addEventListener('change', () => { S.capo = +$('capo').value; save(); applySetup(); });
@@ -244,6 +245,7 @@
   // Left column, top to bottom: 4th, 5th, 6th. Right: 3rd, 2nd, 1st.
   const PEG_Y = [195, 135, 75, 75, 135, 195];       // by string index 0..5 (6th..1st)
   const LEFT = i => i <= 2;
+  const STR_W = [5, 4, 3.1, 2.3, 1.6, 1];   // thickest (6th) to thinnest (1st)
   const NUT_X = [138, 147, 156, 164, 173, 182];
   function drawHead() {
     const tg = targets();
@@ -253,8 +255,9 @@
     s += '<rect class="nut" x="123" y="246" width="74" height="7" rx="2"/>';
     for (let i = 0; i < 6; i++) {
       const px = LEFT(i) ? 118 : 202, y = PEG_Y[i];
-      s += `<line class="str${i === sel && running ? ' on' : ''}" x1="${px}" y1="${y}" x2="${NUT_X[i]}" y2="248"/>`;
-      s += `<line class="str${i === sel && running ? ' on' : ''}" x1="${NUT_X[i]}" y1="253" x2="${NUT_X[i]}" y2="300"/>`;
+      const on = i === sel && running, w = `style="stroke-width:${STR_W[i] + (on ? 0.8 : 0)}"`;
+      s += `<line class="str${on ? ' on' : ''}" ${w} x1="${px}" y1="${y}" x2="${NUT_X[i]}" y2="248"/>`;
+      s += `<line class="str${on ? ' on' : ''}" ${w} x1="${NUT_X[i]}" y1="253" x2="${NUT_X[i]}" y2="300"/>`;
     }
     for (let i = 0; i < 6; i++) {
       const left = LEFT(i), y = PEG_Y[i], on = i === sel && running;
@@ -276,6 +279,7 @@
   function pick(i) {
     if (S.auto) { S.auto = false; save(); applySetup(); }
     sel = i; resetReading(); drawHead();
+    playNote(targets()[i]);   // hear what the string should sound like
     if (!running) start();
   }
   $('head').addEventListener('click', e => { const g = e.target.closest('.btn'); if (g) pick(+g.dataset.i); });
@@ -352,6 +356,7 @@
       raw = new Float32Array(analyser.fftSize); half = new Float32Array(analyser.fftSize / 2);
       micOpenedAt = performance.now();
       running = true;
+      loadStrings();   // the guitar recordings, ready for a tap on a string
       $('cover').hidden = true;
       try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
       drawHead();
@@ -622,11 +627,49 @@
     }
   }
 
-  // ---------- Hear this note (Auto off) ----------
+  // ---------- Hear the note ----------
+  // A real acoustic guitar: the steel-string recordings the singing apps use
+  // (nbrosowsky/tonejs-instruments, CC-BY 3.0), one per semitone from D2 to D5,
+  // which covers every open string here with any capo. Each recording's own
+  // tuning is measured when it loads and corrected, so the note is exact. Until
+  // it has loaded (or offline) the built-in tone plays instead.
+  const SAMPLE_BASE = 'https://nbrosowsky.github.io/tonejs-instruments/samples/guitar-acoustic/';
+  const FILE = ['C', 'Cs', 'D', 'Ds', 'E', 'F', 'Fs', 'G', 'Gs', 'A', 'As', 'B'];
+  const samples = new Map();   // midi -> Promise<{ buf, tune } | null>, with .done once loaded
+  function loadSample(m) {
+    if (!actx || m < 38 || m > 74) return null;
+    if (!samples.has(m)) {
+      const p = (async () => {
+        const res = await fetch(SAMPLE_BASE + FILE[m % 12] + (Math.floor(m / 12) - 1) + '.mp3');
+        if (!res.ok) throw new Error(res.status);
+        const ab = await res.arrayBuffer();
+        const buf = await new Promise((ok, no) => actx.decodeAudioData(ab, ok, no));
+        return { buf, tune: measureTune(buf, m) };
+      })().catch(() => null);
+      p.done = null; p.then(v => { p.done = v; });
+      samples.set(m, p);
+    }
+    return samples.get(m);
+  }
+  // cents the recording is out, from three readings while it rings
+  function measureTune(buf, m) {
+    const d = buf.getChannelData(0), sr = buf.sampleRate, n = 8192, out = [];
+    for (const at of [0.25, 0.5, 0.75]) {
+      const s0 = Math.floor(sr * at);
+      if (s0 + n > d.length) break;
+      const r = detect(d.subarray(s0, s0 + n), sr, 35, 1200);
+      if (!r || r.clarity < 0.85) continue;
+      let c = 1200 * Math.log2(r.freq / hzOf(m));
+      c -= 1200 * Math.round(c / 1200);
+      if (Math.abs(c) <= 40) out.push(c);
+    }
+    out.sort((a, b) => a - b);
+    return out.length ? out[out.length >> 1] : 0;
+  }
+  function loadStrings() { targets().forEach(loadSample); }
+
   // Built from harmonics rather than a plucked-string model so the pitch is exact.
-  function playNote(m) {
-    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
-    actx.resume().catch(() => {});
+  function toneBuffer(m) {
     const sr = actx.sampleRate, f = hzOf(m), len = Math.floor(sr * 2.2), b = actx.createBuffer(1, len, sr), d = b.getChannelData(0);
     const amps = [1, 0.55, 0.35, 0.22, 0.14, 0.09, 0.06];
     for (let i = 0; i < len; i++) {
@@ -634,8 +677,32 @@
       for (let h = 0; h < amps.length; h++) if (f * (h + 1) < sr / 2) v += amps[h] * Math.exp(-t * (1.4 + h * 0.9)) * Math.sin(2 * Math.PI * f * (h + 1) * t);
       d[i] = 0.32 * v * Math.min(1, t / 0.004);
     }
-    const src = actx.createBufferSource(); src.buffer = b; src.connect(actx.destination); src.start();
-    quietUntil = performance.now() + 2300;
+    return b;
+  }
+  let sounding = null;
+  let playId = 0;
+  async function playNote(m) {
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    actx.resume().catch(() => {});
+    loadStrings();
+    if (sounding) { try { sounding.stop(); } catch (e) {} sounding = null; }
+    const id = ++playId, p = loadSample(m);
+    // still downloading: wait a moment for the real guitar rather than the tone
+    if (p && p.done == null) await Promise.race([p, new Promise(r => setTimeout(r, 700))]);
+    if (id !== playId) return;   // another string was tapped meanwhile
+    const real = p && p.done;
+    const src = actx.createBufferSource(), g = actx.createGain(), t = actx.currentTime, RING = 2.2;
+    if (real) {
+      src.buffer = real.buf;
+      src.playbackRate.value = Math.pow(2, -real.tune / 1200);
+      g.gain.setValueAtTime(1.4, t);
+      g.gain.setValueAtTime(1.4, t + RING - 0.4);
+      g.gain.linearRampToValueAtTime(0, t + RING);
+    } else src.buffer = toneBuffer(m);
+    src.connect(g); g.connect(actx.destination); src.start(t);
+    if (real) src.stop(t + RING + 0.05);
+    sounding = src;
+    quietUntil = performance.now() + RING * 1000 + 100;   // don't tune to our own note
     resetReading();
   }
   $('hear').addEventListener('click', () => playNote(targets()[sel]));
