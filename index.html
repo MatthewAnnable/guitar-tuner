@@ -109,10 +109,6 @@
   .cover p { margin: 0; font-size: 14px; color: var(--mute); max-width: 320px; }
   .cover p.err { color: var(--ink); font-weight: 600; }
 
-  .warm { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; font-size: 13px; color: var(--mute);
-    background: var(--glow-amber); border-radius: 12px; padding: 8px 12px; margin: 0 12px 8px; text-align: center; }
-  .warm[hidden] { display: none; }
-  .warm button { font-size: 13px; padding: 4px 12px; }
 
   .sens { margin: 14px 2px 0; }
   .sens label { display: block; font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--mute); margin-bottom: 4px; }
@@ -153,7 +149,6 @@
   <section class="stage" aria-label="Tuner">
     <canvas id="trace" aria-hidden="true"></canvas>
     <div class="note" id="note" aria-hidden="true"></div>
-    <div class="warm" id="warm" hidden><span id="warmText"></span><button type="button" id="skipWarm">Skip</button></div>
     <p class="status" id="status" role="status"></p>
     <svg class="head" id="head" viewBox="0 0 320 300" role="group" aria-label="Strings"></svg>
     <div class="row">
@@ -293,13 +288,43 @@
   let actx = null, analyser = null, stream = null, raw = null, half = null, micOpenedAt = 0, wakeLock = null;
   const isWebKit = /Safari/.test(navigator.userAgent) && !/Chrome|Chromium|Edg|CriOS|FxiOS/.test(navigator.userAgent)
     || /iP(hone|ad|od)/.test(navigator.userAgent);
-  // Safari (and every iPhone browser) can run a newly opened mic about 5% fast
-  // for up to 20s, which reads nearly a semitone sharp. Same wait as the
-  // singing apps: readings show, but no string is ticked off until it's over.
-  const SETTLE_MS = 20000;
-  let settleSkipped = false;
-  const settleLeft = () => (isWebKit && stream && !settleSkipped) ? Math.max(0, SETTLE_MS - (performance.now() - micOpenedAt)) : 0;
-  $('skipWarm').addEventListener('click', () => { settleSkipped = true; $('warm').hidden = true; });
+  // Safari (and every iPhone browser) feeds the mic into Web Audio through a
+  // 1-second buffer. Opening the mic briefly stalls the audio while the mic keeps
+  // recording, so up to a second piles up; Safari then plays it 5% fast until it
+  // has caught up (about 20s), reading nearly a semitone sharp. A fresh copy of
+  // the mic track starts with an empty buffer, so once the stall is over the
+  // tuner swaps to one: no backlog, no wait. A watchdog does the same if the
+  // audio stalls again later (a notification, headphones in or out).
+  let src = null, clockAt = 0, clockCtx = 0, stallAt = 0, freshAt = 0, startFresh = false;
+  function connectTrack(track) {
+    const s = actx.createMediaStreamSource(new MediaStream([track]));
+    s.connect(analyser);
+    if (src) src.disconnect();
+    src = s;
+  }
+  function freshen(now) {
+    const old = stream && stream.getAudioTracks()[0];
+    if (!old || old.readyState !== 'live') return;
+    const t = old.clone();
+    connectTrack(t);
+    stream = new MediaStream([t]);
+    old.stop();
+    freshAt = now; resetReading();
+  }
+  // Compare the audio clock with the wall clock: if the audio fell behind, it stalled.
+  function watchClock(now) {
+    if (!isWebKit || !stream) return;
+    const ct = actx.currentTime;
+    if (clockAt && now - clockAt >= 200) {
+      const lag = (now - clockAt) / 1000 - (ct - clockCtx);
+      if (actx.state !== 'running' || lag > 0.06) stallAt = now;
+      clockAt = now; clockCtx = ct;
+    } else if (!clockAt) { clockAt = now; clockCtx = ct; }
+    if (!startFresh) {
+      // once, as soon as the audio has run smoothly for half a second after opening
+      if (now - micOpenedAt >= 700 && now - Math.max(stallAt, micOpenedAt) >= 500) { startFresh = true; freshen(now); }
+    } else if (stallAt > freshAt && now - stallAt >= 300 && now - freshAt >= 2000) freshen(now);
+  }
 
   const MIC_HELP = 'If you opened this from an email or chat app, open it in Safari or Chrome instead. ' +
     'If you tapped Don\'t Allow: on iPhone or iPad, tap the aA button by the address, then Website Settings › Microphone › Allow; ' +
@@ -321,9 +346,9 @@
         await new Promise(r => setTimeout(r, 300));
         stream = await navigator.mediaDevices.getUserMedia(c);
       }
-      const src = actx.createMediaStreamSource(stream);
       analyser = actx.createAnalyser(); analyser.fftSize = 4096;
-      src.connect(analyser);
+      src = null; connectTrack(stream.getAudioTracks()[0]);
+      clockAt = 0; stallAt = 0; freshAt = 0; startFresh = false;
       raw = new Float32Array(analyser.fftSize); half = new Float32Array(analyser.fftSize / 2);
       micOpenedAt = performance.now();
       running = true;
@@ -337,7 +362,8 @@
   }
   function stop() {
     if (stream) stream.getTracks().forEach(t => t.stop());
-    stream = null; analyser = null; running = false;
+    if (src) src.disconnect();
+    stream = null; src = null; analyser = null; running = false;
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     $('cover').hidden = false; $('start').textContent = 'Start tuning';
     $('coverMsg').className = ''; $('coverMsg').textContent = 'The tuner listens through your microphone. Nothing is recorded or sent anywhere.';
@@ -467,7 +493,7 @@
 
     if (Math.abs(cents) <= IN_TUNE) {
       if (!okSince) okSince = now;
-      if (now - okSince >= HOLD_MS && !tuned.has(sel) && settleLeft() === 0) {
+      if (now - okSince >= HOLD_MS && !tuned.has(sel)) {
         tuned.add(sel); tickedThisNote = true; drawHead(); updateReset();
       }
     } else okSince = 0;
@@ -482,9 +508,6 @@
     const tg = targets(), m = tg[sel];
     $('note').innerHTML = running ? `${nameOf(m)}<sub>${octOf(m)}</sub>` : '';
     $('note').className = 'note' + (running && cents != null && Math.abs(cents) <= IN_TUNE ? ' ok' : '');
-    const left = settleLeft();
-    $('warm').hidden = !(running && left > 0);
-    if (left > 0) $('warmText').textContent = `Mic warming up: ${Math.ceil(left / 1000)}s. Safari can read a little sharp at first, so strings won't tick yet.`;
     if (!running) return setStatus('');
     if (tuned.size === 6) return setStatus('All six strings are in tune. Happy practising!', 'ok');
     const what = `${ORD[sel]} string (${nameOf(m)})`;
@@ -492,7 +515,10 @@
       return setStatus(S.auto ? 'Play any open string' : `Play the ${what}`);
     }
     const c = Math.round(cents);
-    if (Math.abs(cents) <= IN_TUNE) return setStatus(`In tune <small>${what}</small>`, 'ok');
+    if (Math.abs(cents) <= IN_TUNE) {
+      if (!c) return setStatus(`Spot on <small>${what}</small>`, 'ok');
+      return setStatus(`In tune <small>${Math.abs(c)} cent${Math.abs(c) > 1 ? 's' : ''} ${cents < 0 ? 'low: a touch up' : 'high: a touch down'} for spot on</small>`, 'ok');
+    }
     if (Math.abs(cents) > 50) {
       const semis = Math.round(Math.abs(cents) / 100);
       const way = cents < 0 ? 'Much too low: tune up' : 'Much too high: tune down';
@@ -559,15 +585,21 @@
       g.strokeStyle = col.ink; g.beginPath(); g.arc(cx, cy, 17, 0, Math.PI * 2); g.stroke();
     }
     // where it is now, with the number of cents beside it
-    if (running && cents != null && !ok) {
-      const x = xOf(cents), cc = colourFor(cents);
-      g.fillStyle = cc; g.beginPath(); g.arc(x, cy, 9, 0, Math.PI * 2); g.fill();
-      const txt = (cents > 0 ? '+' : '−') + Math.min(999, Math.abs(Math.round(cents)));
+    // (kept when in tune too, so you can still see 2 cents and get it spot on)
+    if (running && cents != null) {
+      const x = xOf(cents), cc = colourFor(cents), r0 = Math.round(cents);
+      if (!ok || r0) {   // spot on: the tick in the circle says it all
+        g.fillStyle = cc; g.beginPath(); g.arc(x, cy, ok ? 7 : 9, 0, Math.PI * 2); g.fill();
+        if (ok) { g.strokeStyle = col.card; g.lineWidth = 2.5; g.stroke(); }
+      }
+      const txt = r0 === 0 ? '0' : (cents > 0 ? '+' : '−') + Math.min(999, Math.abs(r0));
       g.font = '800 14px Manrope, system-ui, sans-serif'; g.textBaseline = 'middle';
       const tw = g.measureText(txt).width, bw = tw + 14;
       // beside the dot on the outside, so it never hides the dot or the circle
-      let bx = cents < 0 ? x - 16 - bw : x + 16;
-      if (bx < 4 || bx + bw > W - 4) bx = cents < 0 ? x + 16 : x - 16 - bw;
+      const gap = ok ? 24 : 16;   // clear of the green circle when in tune
+      let bx = cents < 0 ? x - gap - bw : x + gap;
+      if (ok) bx = cents < 0 ? Math.min(x - 14, cx - 24) - bw : Math.max(x + 14, cx + 24);
+      if (bx < 4 || bx + bw > W - 4) bx = cents < 0 ? x + gap : x - gap - bw;
       g.strokeStyle = cc; g.lineWidth = 2; g.fillStyle = col.card;
       const rx = bx, ry = cy - 13, rw = bw, rh = 26;
       g.beginPath(); if (g.roundRect) g.roundRect(rx, ry, rw, rh, 13); else g.rect(rx, ry, rw, rh); g.fill(); g.stroke();
@@ -597,7 +629,7 @@
   let lastRead = 0;
   function frame(now) {
     requestAnimationFrame(frame);
-    if (running && analyser && now - lastRead >= 30) { lastRead = now; read(now); }
+    if (running && analyser && now - lastRead >= 30) { lastRead = now; watchClock(now); read(now); }
     describe(now);
     $('lvl').style.width = (running ? Math.min(100, Math.sqrt(level) * 220) : 0) + '%';
     draw(now);
