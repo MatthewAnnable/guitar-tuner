@@ -114,6 +114,13 @@
   .warm[hidden] { display: none; }
   .warm button { font-size: 13px; padding: 4px 12px; }
 
+  .sens { margin: 14px 2px 0; }
+  .sens label { display: block; font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--mute); margin-bottom: 4px; }
+  .sens label span { font-weight: 500; letter-spacing: 0; text-transform: none; margin-left: 6px; }
+  .sens-row { display: flex; align-items: center; gap: 12px; }
+  .sens input { flex: 1; min-width: 0; }
+  .lvl { width: 80px; height: 8px; border-radius: 4px; background: var(--chip); overflow: hidden; flex: none; }
+  .lvl span { display: block; height: 100%; width: 0; background: var(--accent); }
   .hint { color: var(--mute); font-size: 13px; margin: 14px 2px 0; }
   .hint b { color: var(--ink); }
 </style>
@@ -159,6 +166,11 @@
     </div>
   </section>
 
+  <div class="sens">
+    <label for="sens">Sensitivity <span>move right if it isn't hearing your guitar</span></label>
+    <div class="sens-row"><input id="sens" type="range" min="0" max="100"><span class="lvl" aria-hidden="true"><span id="lvl"></span></span></div>
+  </div>
+
   <p class="hint"><b>Tune up</b> means tighten the string (the note goes higher); <b>tune down</b> means loosen it.
     If you go past the note, go a little below and come back up to it: the string holds its tuning better.</p>
 </main>
@@ -189,13 +201,14 @@
 
   // ---------- Settings ----------
   const KEY = 'guitar-tuner';
-  const S = { tuning: 'standard', capo: 0, auto: true };
+  const S = { tuning: 'standard', capo: 0, auto: true, sens: 90 };
   try { Object.assign(S, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
   const q = new URLSearchParams(location.search);
   if (q.has('tuning') && TUNINGS[q.get('tuning')]) S.tuning = q.get('tuning');
   if (q.has('capo')) S.capo = Math.max(0, Math.min(9, parseInt(q.get('capo'), 10) || 0));
   if (q.has('auto')) S.auto = q.get('auto') !== '0';
   if (!TUNINGS[S.tuning]) S.tuning = 'standard';
+  S.sens = Math.max(0, Math.min(100, +S.sens || 90));
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
 
   const targets = () => TUNINGS[S.tuning].notes.map(m => m + S.capo);
@@ -227,6 +240,8 @@
   $('tuning').addEventListener('change', () => { S.tuning = $('tuning').value; sel = 0; save(); applySetup(); });
   $('capo').addEventListener('change', () => { S.capo = +$('capo').value; save(); applySetup(); });
   $('auto').addEventListener('change', () => { S.auto = $('auto').checked; save(); applySetup(); });
+  $('sens').value = S.sens;
+  $('sens').addEventListener('input', () => { S.sens = +$('sens').value; save(); });
   $('reset').addEventListener('click', () => { tuned.clear(); sel = 0; resetReading(); drawHead(); updateReset(); });
   function updateReset() { $('reset').hidden = tuned.size === 0; }
 
@@ -368,14 +383,38 @@
   let heardAt = 0;            // last time a clear pitch came in
   let okSince = 0;            // when it came within the in-tune band
   let tickedThisNote = false; // string ticked during this pluck (Auto off moves on once it rings out)
-  let switchVotes = 0, switchTo = -1;
+  let level = 0;              // recent loudness, for the level bar
   let quietUntil = 0;         // ignore the mic while "Hear this note" plays
   const history = [];         // { t, c } for the trace; c null for a gap
   const IN_TUNE = 5;          // cents either side that count as in tune
   const HOLD_MS = 600;        // how long it must stay there to be ticked
   let lastStatus = '';
 
-  function resetReading() { recent.length = 0; cents = null; okSince = 0; switchVotes = 0; history.push({ t: performance.now(), c: null }); }
+  function resetReading() { recent.length = 0; cents = null; okSince = 0; lastF = 0; jumpF = 0; heardAt = 0; history.push({ t: performance.now(), c: null }); }
+
+  // Quiet guitars: the gate is far lower than the singing apps' and the
+  // Sensitivity slider (same scale as Note Reading) can take it lower still.
+  // Once a note is heard it's held: dropouts up to NOTE_GAP keep the line
+  // going, an octave slip (an overtone heard instead of the note) is folded
+  // back, and a jump to a different note only counts once it lasts SWITCH_MS,
+  // so Auto doesn't hop from the low E to the D string mid-note.
+  const NOTE_GAP = 1500;      // ms of no clear pitch before the note counts as finished
+  const SWITCH_MS = 1000;     // ms a new pitch must last before it replaces the held one
+  let lastF = 0;              // held pitch (Hz) of the note ringing now
+  let jumpF = 0, jumpSince = 0;
+  const gate = () => 0.02 * Math.pow(0.035, S.sens / 100);   // 0..100 -> 0.02 .. 0.0007
+
+  function endNote(now) {
+    if (cents != null) history.push({ t: now, c: null });
+    recent.length = 0; cents = null; okSince = 0; lastF = 0; jumpF = 0;
+    // Auto off: once a ticked string rings out, move on to the next one still to tune
+    if (!S.auto && tickedThisNote) {
+      for (let k = 1; k <= 6; k++) { const j = (sel + k) % 6; if (!tuned.has(j)) { sel = j; break; } }
+      drawHead();
+    }
+    tickedThisNote = false; heardAt = 0;
+  }
+  function hold(now) { if (cents != null) history.push({ t: now, c: cents }); }
 
   function read(now) {
     if (now < quietUntil) return;
@@ -384,40 +423,44 @@
     for (let i = 0; i < half.length; i++) half[i] = (raw[2 * i] + raw[2 * i + 1]) * 0.5;
     let s = 0; for (let i = 0; i < half.length; i++) s += half[i] * half[i];
     const rms = Math.sqrt(s / half.length);
+    level = Math.max(rms, level * 0.85);
     let f = null;
-    if (rms > 0.006) {
+    if (rms >= gate()) {
       const r = detect(half, actx.sampleRate / 2, 60, 1000);
-      if (r && r.clarity > 0.86) f = r.freq;
+      // a note already ringing is followed down to a fainter, less clear signal
+      if (r && r.clarity >= (lastF ? 0.6 : 0.78)) f = r.freq;
     }
     if (f == null) {
-      if (heardAt && now - heardAt > 180) {
-        if (cents != null) history.push({ t: now, c: null });
-        recent.length = 0; cents = null; okSince = 0;
-        // Auto off: once a ticked string rings out, move on to the next one still to tune
-        if (!S.auto && tickedThisNote) {
-          tickedThisNote = false;
-          for (let k = 1; k <= 6; k++) { const j = (sel + k) % 6; if (!tuned.has(j)) { sel = j; break; } }
-          drawHead();
-        }
-        heardAt = 0;
-      }
+      if (heardAt && now - heardAt > NOTE_GAP) endNote(now); else hold(now);
       return;
+    }
+    if (lastF) {
+      // overtones: an octave (or octave and a fifth) above or below the held note is the same string
+      let d = 1200 * Math.log2(f / lastF);
+      for (const [k, div] of [[1200, 2], [-1200, 0.5], [1902, 3], [2400, 4]]) {
+        if (Math.abs(d - k) < 60) { f /= div; d -= k; break; }
+      }
+      if (Math.abs(d) > 150) {
+        // a different note: only believe it once it has lasted SWITCH_MS
+        if (!jumpF || Math.abs(1200 * Math.log2(f / jumpF)) > 100) { jumpF = f; jumpSince = now; }
+        else jumpF = f;
+        if (now - jumpSince < SWITCH_MS) { heardAt = now; hold(now); return; }
+        recent.length = 0; cents = null; okSince = 0; lastF = 0; tickedThisNote = false;
+      } else jumpF = 0;
     }
     heardAt = now;
     recent.push(f); if (recent.length > 5) recent.shift();
     const fm = [...recent].sort((a, b) => a - b)[recent.length >> 1];
     const tg = targets();
 
-    if (S.auto) {
+    // Auto: the string is chosen when a note starts, then kept while it rings
+    if (S.auto && !lastF) {
       let best = 0, bd = Infinity;
       tg.forEach((m, i) => { const d = Math.abs(1200 * Math.log2(fm / hzOf(m))); if (d < bd) { bd = d; best = i; } });
-      if (bd > 600) return;   // nowhere near any open string: probably not a string
-      if (best !== sel) {
-        if (best === switchTo) switchVotes++; else { switchTo = best; switchVotes = 1; }
-        if (switchVotes >= 3 || cents == null) { sel = best; switchVotes = 0; cents = null; okSince = 0; drawHead(); }
-        else return;
-      } else switchVotes = 0;
+      if (bd > 600) { recent.length = 0; return; }   // nowhere near any open string
+      if (best !== sel) { sel = best; okSince = 0; drawHead(); }
     }
+    lastF = fm;
     const c = 1200 * Math.log2(fm / hzOf(tg[sel]));
     cents = cents == null || Math.abs(c - cents) > 40 ? c : cents + 0.35 * (c - cents);
     history.push({ t: now, c: cents });
@@ -556,6 +599,7 @@
     requestAnimationFrame(frame);
     if (running && analyser && now - lastRead >= 30) { lastRead = now; read(now); }
     describe(now);
+    $('lvl').style.width = (running ? Math.min(100, Math.sqrt(level) * 220) : 0) + '%';
     draw(now);
   }
   applySetup();
