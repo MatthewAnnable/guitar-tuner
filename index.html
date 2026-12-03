@@ -377,7 +377,7 @@
         stream = await navigator.mediaDevices.getUserMedia(c);
       }
       analyser = actx.createAnalyser(); analyser.fftSize = 4096;
-      makeFilters();
+      makeFilters(); setupSpectrum();
       src = null; connectTrack(stream.getAudioTracks()[0]);
       clockAt = 0; stallAt = 0; freshAt = 0; startFresh = false;
       raw = new Float32Array(analyser.fftSize); half = new Float32Array(analyser.fftSize / 2);
@@ -436,6 +436,53 @@
   }
   window.TunerDetect = detect;   // for checking with test tones
 
+  // The same measure, but only within 3.5 semitones of one expected pitch: once the
+  // string is known, this reads that string alone. The neighbouring strings (4 or 5
+  // semitones away) and octave slips fall outside the range it looks at. A string
+  // further out than that is a job for Auto off.
+  const NEAR = Math.pow(2, 3.5 / 12);
+  let sqSum = new Float64Array(0), hpBuf = new Float32Array(0);
+  // Cut everything below the expected pitch first (three times through a low cut just
+  // under it), so a lower string still ringing hardly counts. The string's own pitch is
+  // softened too, but its overtones keep the same period, so the reading doesn't move.
+  function cutBelow(buf, sr, fc) {
+    if (hpBuf.length !== buf.length) hpBuf = new Float32Array(buf.length);
+    const w = 2 * Math.PI * fc / sr, cw = Math.cos(w), al = Math.sin(w) / (2 * Math.SQRT1_2), a0 = 1 + al;
+    const b0 = (1 + cw) / 2 / a0, b1 = -(1 + cw) / a0, b2 = b0, a1 = -2 * cw / a0, a2 = (1 - al) / a0;
+    let src = buf;
+    for (let pass = 0; pass < 3; pass++) {
+      let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const x = src[i], y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1; x1 = x; y2 = y1; y1 = y; hpBuf[i] = y;
+      }
+      src = hpBuf;
+    }
+    return hpBuf.subarray(Math.floor(3 * sr / fc));   // skip the filter's start-up
+  }
+  function detectNear(buf, sr, hz) {
+    buf = cutBelow(buf, sr, hz * 0.95);
+    const n = buf.length;
+    const tLo = Math.max(2, Math.floor(sr / (hz * NEAR))), tHi = Math.min((n >> 1) - 2, Math.ceil(sr * NEAR / hz));
+    if (tHi - tLo < 3) return null;
+    if (sqSum.length !== n + 1) sqSum = new Float64Array(n + 1);
+    for (let i = 0; i < n; i++) sqSum[i + 1] = sqSum[i] + buf[i] * buf[i];
+    const vals = new Float32Array(tHi - tLo + 3);
+    for (let tau = tLo - 1; tau <= tHi + 1; tau++) {
+      let acf = 0;
+      for (let i = 0; i < n - tau; i++) acf += buf[i] * buf[i + tau];
+      const m = sqSum[n - tau] + sqSum[n] - sqSum[tau];
+      vals[tau - tLo + 1] = m > 0 ? 2 * acf / m : 0;
+    }
+    let best = -1;
+    for (let j = 1; j < vals.length - 1; j++) if (vals[j] > vals[j - 1] && vals[j] >= vals[j + 1] && (best < 0 || vals[j] > vals[best])) best = j;
+    if (best < 0) return null;
+    const a = vals[best - 1], b = vals[best], c = vals[best + 1];
+    const shift = (a - c) / (2 * (a - 2 * b + c) || 1);
+    return { freq: sr / (best + tLo - 1 + shift), clarity: b };
+  }
+  window.TunerDetectNear = detectNear;
+
   // ---------- Reading the strings ----------
   const recent = [];          // last few raw frequencies, for a median
   let cents = null;           // smoothed cents from the target
@@ -462,9 +509,101 @@
   const PLUCK_MS = 60;        // ...or this long when it came with a fresh pluck
   let env = 0, pluckAt = 0;   // slow loudness envelope; time of the last sudden rise
   let lastF = 0;              // held pitch (Hz) of the note ringing now
-  let noteAt = 0, lockClar = 0; // when it was first heard, and how clearly
+  const FRESH_MS = 350;       // after a pluck, what's heard is taken at face value for this long (Auto off)
   let jumpF = 0, jumpSince = 0;
   const gate = () => 0.02 * Math.pow(0.035, S.sens / 100);   // 0..100 -> 0.02 .. 0.0007
+
+  // ---------- Which string was just plucked (Auto) ----------
+  // Two strings sounding together can make one wave: a B still ringing under the high E
+  // repeats at the low E's pitch, and so does the low E under the high E, which is its
+  // fourth harmonic. So when a pluck lands, the tuner compares the spectrum with the one
+  // just before it and asks which string's harmonics are the new part of the sound.
+  let spec = null, mag = null, ref = null, D = null, binHz = 0, KMAX = 0;
+  const refHist = [];         // the ringing spectrum over the last few frames
+  let onsetAt = 0, onsetBase = null, decided = true, pickedAt = 0;
+  let replacedF = 0;          // the string the last pluck took over from, which may ring on
+  function setupSpectrum() {
+    analyser.smoothingTimeConstant = 0;
+    spec = new Float32Array(analyser.frequencyBinCount);
+    binHz = actx.sampleRate / analyser.fftSize;
+    KMAX = Math.min(spec.length - 2, Math.ceil(2400 / binHz));
+    mag = new Float32Array(KMAX + 2); ref = new Float32Array(KMAX + 2); D = new Float32Array(KMAX + 2);
+    refHist.length = 0; onsetAt = 0; onsetBase = null; decided = true;
+  }
+  function watchSpectrum(now, rms) {
+    analyser.getFloatFrequencyData(spec);
+    let total = 0, rise = 0;
+    for (let k = 2; k <= KMAX; k++) {
+      const v = spec[k] > -160 ? Math.pow(10, spec[k] / 20) : 0;
+      mag[k] = v; total += v;
+      if (v > 1.5 * ref[k]) rise += v - 1.5 * ref[k];
+    }
+    // a new sound: a good share of the spectrum has just appeared, or the loudness jumped
+    const onset = rms >= gate() * 2.5 && total > 0 && (rise > 0.2 * total || pluckAt === now);
+    if (onset && now - onsetAt > 200) {
+      onsetAt = now; onsetBase = refHist.length ? refHist[0] : ref.slice(); decided = false; }
+    for (let k = 2; k <= KMAX; k++) ref[k] = Math.max(mag[k], ref[k] * 0.9);
+    refHist.push(ref.slice()); if (refHist.length > 4) refHist.shift();
+  }
+  const HW = [1, 0.8, 0.65, 0.55, 0.5, 0.45];          // weight of each harmonic
+  // where a lower string's partials would sit, between this string's own harmonics
+  const UNDER = [1 / 4, 1 / 3, 1 / 2, 2 / 3, 3 / 4, 5 / 4, 4 / 3, 3 / 2, 5 / 3, 7 / 4, 9 / 4, 7 / 3, 5 / 2, 8 / 3];
+  function pluckedString(tg) {
+    let sum = 0, total = 0;
+    for (let k = 2; k <= KMAX; k++) { D[k] = Math.max(0, mag[k] - 1.2 * onsetBase[k]); sum += D[k]; total += mag[k]; }
+    if (!sum || sum < 0.15 * total) return -1;   // hardly anything new: a swell in the same note
+    const P = hz => { const k = hz / binHz, a = Math.round(k * 0.97), b = Math.round(k * 1.03); if (a < 2 || b > KMAX) return 0; let m = 0; for (let j = a; j <= b; j++) m = Math.max(m, D[j]); return m; };
+    let best = -1, bestS = 0;
+    const raws = [];
+    const scores = tg.map((m, i) => {
+      const f0 = hzOf(m);
+      let sc = 0, raw = 0, pen = 0;
+      // Under 140 Hz is left out: the thump of the guitar body sits there, and phone
+      // mics barely hear the low strings' own pitch anyway, so they go by their overtones.
+      // Its first counted harmonic gets the full weight, so low and high strings compare fairly.
+      const h0 = Math.max(1, Math.ceil(140 / f0));
+      for (let j = 0; j < 6; j++) { const hz = (h0 + j) * f0; if (hz > 1400) break; const v = P(hz); sc += HW[j] * v; raw += v; }
+      // new energy between this string's harmonics, where a lower string's would be,
+      // means a lower string was plucked. Spots close to one of its own harmonics are
+      // skipped: the analysis can't separate partials much closer than about 30 Hz.
+      for (const r of UNDER) {
+        const hz = r * f0, gap = Math.abs(hz - Math.round(r) * f0);
+        if (hz >= 140 && hz <= 1400 && Math.min(gap, f0 - gap) >= Math.max(30, 0.06 * hz)) pen += P(hz);
+      }
+      sc -= 0.8 * pen;
+      raws[i] = raw;
+      if (sc > bestS) { bestS = sc; best = i; }
+      return sc;
+    });
+    // Some strings sit inside another's harmonics (high E = 3 x A = 4 x low E, B = 3 x
+    // low E, in Drop D the D = 2 x low D). Every harmonic of the higher string is also
+    // one of the lower string's, so the lower one can win on points. It's only really
+    // the lower string if some of its other harmonics are there too.
+    // (And the other way round: a lower string plucked again shows its other harmonics.)
+    const ownShare = (lo, k) => {   // the lower string's harmonics that the higher one lacks, against those it shares
+      let own = 0, shared = 0;
+      for (let h = 1; h <= 8; h++) { const hz = h * lo; if (hz < 140 || hz > 1400) continue; if (h % k) own += P(hz); else shared += P(hz); }
+      return shared > 0 ? own / shared : 1;
+    };
+    const multiple = (hi, lo) => { const n = hi / lo, k = Math.round(n); return k >= 2 && Math.abs(n - k) <= 0.02 * k ? k : 0; };
+    if (best >= 0) {
+      const fb = hzOf(tg[best]);
+      let moved = false;
+      // a string held now and plucked again brightens unevenly, so then it takes much less
+      const lim = best === sel && lastF ? 0.12 : 0.35;
+      tg.forEach((m, i) => {   // best is the lower string: is it really a higher one?
+        const k = multiple(hzOf(m), fb);
+        if (!moved && k && scores[i] > 0 && ownShare(fb, k) < lim) { best = i; bestS = scores[i]; moved = true; }
+      });
+      if (!moved) tg.forEach((m, i) => {   // best is the higher string: was a lower one plucked?
+        const k = multiple(fb, hzOf(m));
+        if (!moved && k && ownShare(hzOf(m), k) >= 0.6) { best = i; bestS = scores[i]; moved = true; }
+      });
+    }
+    // a knock or a click spreads across the spectrum: a string puts most of it in its harmonics
+    const share = best >= 0 ? raws[best] / sum : 0;
+    return share >= 0.12 ? best : -1;
+  }
 
   function endNote(now) {
     if (cents != null) history.push({ t: now, c: null });
@@ -487,31 +626,83 @@
     const rms = Math.sqrt(s / half.length);
     level = Math.max(rms, level * 0.85);
     // a pluck: loudness jumps well above where it was a moment ago
-    if (rms >= gate() * 2 && rms > env * 1.8) pluckAt = now;
+    if (rms >= gate() * 3 && rms > env * 1.5) pluckAt = now;
     env = env ? env + 0.15 * (rms - env) : rms;
-    let f = null, clar = 0;
+    watchSpectrum(now, rms);
+    const sr2 = actx.sampleRate / 2, tg = targets();
+    if (rms < gate()) replacedF = 0;   // quiet: nothing is ringing on any more
+
+    // Auto: a fresh pluck decides the string from the part of the sound that's new
+    if (S.auto && !decided && rms >= gate()) {
+      const age = now - onsetAt;
+      // The guitar body's thump (around 100 and 200 Hz) is over by about 0.12 s, while
+      // the string rings on, so that's when the new sound is judged.
+      if (age < 120) { hold(now); return; }
+      const best = pluckedString(tg);
+      if (best >= 0) {
+        const r = detectNear(half, sr2, hzOf(tg[best]));
+        // The harmonics have shown which string it is. Its pitch may not read clearly yet
+        // if the last string is still ringing loudly: the reading starts once it does.
+        decided = true;
+        if (best !== sel) { replacedF = lastF; sel = best; tickedThisNote = false; drawHead(); }
+        recent.length = 0; cents = null; okSince = 0; jumpF = 0; pickedAt = now; heardAt = now;
+        lastF = r && r.clarity >= 0.5 ? r.freq : hzOf(tg[best]);
+      }
+      if (age > 300) decided = true;
+    }
+
+    let f = null, clar = 0, wide = null;
     if (rms >= gate()) {
       const pr = pitchRange();
-      const r = detect(half, actx.sampleRate / 2, pr.fMin, pr.fMax);
-      // a note already ringing is followed down to a fainter, less clear signal
-      if (r && r.clarity >= (lastF ? 0.6 : 0.78)) { f = r.freq; clar = r.clarity; }
+      wide = detect(half, sr2, pr.fMin, pr.fMax);
+      if (S.auto && lastF) {
+        // the string is known: read it in its own range
+        const r = detectNear(half, sr2, hzOf(tg[sel]));
+        // only a clear reading: with another string still ringing loudly, a weak one leans towards it
+        if (r && r.clarity >= 0.85) { f = r.freq; clar = r.clarity; }
+      } else if (wide && wide.clarity >= (lastF ? 0.6 : 0.78)) { f = wide.freq; clar = wide.clarity; }
     }
+    // Auto: a different string with no clear pluck (played softly, or once the last one
+    // faded) still takes over once the held string can't be heard clearly any more and
+    // the new one has lasted SWITCH_MS. Not in the 1.5s after a pluck picked the string:
+    // the string before it may still be ringing louder for a moment. Overtones of the held
+    // string are folded back first, so they don't count.
+    // (The string a pluck just took over from is left out: it may simply ring on.)
+    const ringingOn = hz => replacedF && [1, 2, 3, 4].some(k => Math.abs(1200 * Math.log2(hz / (replacedF * k))) < 60);
+    if (S.auto && lastF && f == null && now - pickedAt > 1500 && wide && wide.clarity >= 0.85 && !ringingOn(wide.freq)) {
+      let wf = wide.freq, d = 1200 * Math.log2(wf / lastF);
+      for (const [k, div] of [[1200, 2], [-1200, 1 / 2], [1902, 3], [-1902, 1 / 3], [2400, 4], [-2400, 1 / 4]]) {
+        if (Math.abs(d - k) < 60) { wf /= div; d -= k; break; }
+      }
+      if (Math.abs(d) > 150) {
+        if (!jumpF || Math.abs(1200 * Math.log2(wf / jumpF)) > 100) { jumpF = wf; jumpSince = now; }
+        else jumpF = wf;
+        if (now - jumpSince >= SWITCH_MS) {
+          recent.length = 0; cents = null; okSince = 0; lastF = 0; jumpF = 0; tickedThisNote = false;
+          f = wide.freq; clar = wide.clarity;   // picked afresh below
+        }
+      } else jumpF = 0;
+    } else if (S.auto && lastF && f != null) jumpF = 0;   // the held string is still clear
     if (f == null) {
       if (heardAt && now - heardAt > NOTE_GAP) endNote(now); else hold(now);
       return;
     }
-    if (lastF) {
-      // overtones: an octave (or octave and a fifth) above or below the held note is the same string
+    if (lastF && !S.auto) {
+      // While a note just rings on, an overtone (an octave, an octave and a fifth or two
+      // octaves from it) is the same string slipping, so it's folded back. But the high E
+      // is two octaves above the low E, the B an octave and a fifth above it and the high E
+      // the same above the A: right after a fresh pluck, what's heard is the new string,
+      // so nothing is folded. That also lets the real note take over from the thump of
+      // the guitar body that comes a moment before it.
+      const fresh = now - pluckAt < FRESH_MS;
       let d = 1200 * Math.log2(f / lastF);
-      // ...except at the very start of a pluck: the thump of the guitar body (around
-      // 100 Hz) can be heard for a moment before the string. If a much clearer pitch
-      // follows within 0.4s, that's the real note, not an overtone of the thump.
-      const early = now - noteAt < 400 && clar >= 0.95 && clar - lockClar >= 0.04;
-      if (!early) for (const [k, div] of [[1200, 2], [-1200, 0.5], [1902, 3], [2400, 4]]) {
+      if (!fresh) for (const [k, div] of [[1200, 2], [-1200, 0.5], [1902, 3], [2400, 4]]) {
         if (Math.abs(d - k) < 60) { f /= div; d -= k; break; }
       }
       if (Math.abs(d) > 150) {
-        // a different note: only believe it once it has lasted SWITCH_MS
+        // a faint, unclear pitch (a knock, a voice, the next string brushed) doesn't move a held note
+        if (clar < 0.85) { heardAt = now; hold(now); return; }
+        // a different note: only believe it once it has lasted SWITCH_MS (PLUCK_MS after a pluck)
         if (!jumpF || Math.abs(1200 * Math.log2(f / jumpF)) > 100) { jumpF = f; jumpSince = now; }
         else jumpF = f;
         const need = pluckAt >= jumpSince - 150 ? PLUCK_MS : SWITCH_MS;
@@ -522,9 +713,12 @@
     heardAt = now;
     recent.push(f); if (recent.length > 5) recent.shift();
     let fm = [...recent].sort((a, b) => a - b)[recent.length >> 1];
-    const tg = targets();
 
-    // Auto: the string is chosen when a note starts, then kept while it rings
+    // Auto: the string is chosen when a note starts, then kept while it rings. It
+    // waits for three readings (about 50 ms) and takes the middle one, so one stray
+    // reading at the very start of a pluck can't pick the wrong string.
+    if (S.auto && !lastF && ringingOn(f)) { recent.length = 0; hold(now); return; }   // the string just moved on from
+    if (S.auto && !lastF && recent.length < 3) { hold(now); return; }
     if (S.auto && !lastF) {
       const near = hz => { let b = 0, bd = Infinity; tg.forEach((m, i) => { const d = Math.abs(1200 * Math.log2(hz / hzOf(m))); if (d < bd) { bd = d; b = i; } }); return [b, bd]; };
       let [best, bd] = near(fm);
@@ -540,7 +734,6 @@
     }
     // the chosen string heard an octave up (Auto off, low E) is still that string
     if (!lastF && Math.abs(1200 * Math.log2(fm / (2 * hzOf(tg[sel])))) < 60) { fm /= 2; for (let k = 0; k < recent.length; k++) recent[k] /= 2; }
-    if (!lastF) { noteAt = now; lockClar = clar; }
     lastF = fm;
     const c = 1200 * Math.log2(fm / hzOf(tg[sel]));
     cents = cents == null || Math.abs(c - cents) > 40 ? c : cents + 0.35 * (c - cents);
@@ -567,6 +760,8 @@
     if (tuned.size === 6) return setStatus('All six strings are in tune. Happy practising!', 'ok');
     const what = `${ORD[sel]} string (${nameOf(m)})`;
     if (cents == null) {
+      // Auto: a pluck chose the string but the last one is still ringing over it
+      if (S.auto && lastF) return setStatus(`Listening to the ${what} <small>if it doesn't settle, stop the last string ringing</small>`);
       return setStatus(S.auto ? 'Play any open string' : `Play the ${what}`);
     }
     const c = Math.round(cents);
