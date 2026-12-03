@@ -232,6 +232,7 @@
     tuned.clear(); resetReading();
     drawHead(); updateReset();
     loadStrings();   // a new tuning or capo needs other recordings
+    setFilters();    // ...and a different range of pitches to listen for
   }
   $('tuning').addEventListener('change', () => { S.tuning = $('tuning').value; sel = 0; save(); applySetup(); });
   $('capo').addEventListener('change', () => { S.capo = +$('capo').value; save(); applySetup(); });
@@ -299,10 +300,35 @@
   // the mic track starts with an empty buffer, so once the stall is over the
   // tuner swaps to one: no backlog, no wait. A watchdog does the same if the
   // audio stalls again later (a notification, headphones in or out).
+  // Street noise: traffic and wind rumble sit below the lowest string, hiss and
+  // squeaks above the highest. Filters in front of the analyser cut both, and
+  // detect() only accepts pitches a guitar in this tuning and capo can make,
+  // so a rumble a few semitones under the low E can't take over the reading.
+  let hps = [], lp = null;
+  const HP_STAGES = 4;   // steep: rumble a few semitones under the low string all but disappears
+  function pitchRange() {
+    const tg = targets(), lo = hzOf(Math.min(...tg)), hi = hzOf(Math.max(...tg));
+    return { lo, hi, fMin: lo * Math.pow(2, -250 / 1200), fMax: hi * 2.2 };
+  }
+  function makeFilters() {
+    const f = type => { const b = actx.createBiquadFilter(); b.type = type; b.Q.value = 0; return b; };   // Q is in dB here: 0 = no bump
+    hps = Array.from({ length: HP_STAGES }, () => f('highpass')); lp = f('lowpass');
+    hps.forEach((h, i) => h.connect(hps[i + 1] || lp)); lp.connect(analyser);
+    setFilters();
+  }
+  function setFilters() {
+    if (!lp) return;
+    const { lo, hi } = pitchRange();
+    // Set above the low string itself: a filter can't split notes a few semitones
+    // apart, and the low string still comes through on its overtones, the way
+    // phone mics hear it anyway (the period, and so the pitch, doesn't change).
+    hps.forEach(h => { h.frequency.value = lo * 1.3; });
+    lp.frequency.value = Math.max(900, hi * 3);              // keeps the first overtones, cuts hiss
+  }
   let src = null, clockAt = 0, clockCtx = 0, stallAt = 0, freshAt = 0, startFresh = false;
   function connectTrack(track) {
     const s = actx.createMediaStreamSource(new MediaStream([track]));
-    s.connect(analyser);
+    s.connect(hps[0]);
     if (src) src.disconnect();
     src = s;
   }
@@ -351,6 +377,7 @@
         stream = await navigator.mediaDevices.getUserMedia(c);
       }
       analyser = actx.createAnalyser(); analyser.fftSize = 4096;
+      makeFilters();
       src = null; connectTrack(stream.getAudioTracks()[0]);
       clockAt = 0; stallAt = 0; freshAt = 0; startFresh = false;
       raw = new Float32Array(analyser.fftSize); half = new Float32Array(analyser.fftSize / 2);
@@ -368,6 +395,7 @@
   function stop() {
     if (stream) stream.getTracks().forEach(t => t.stop());
     if (src) src.disconnect();
+    if (lp) { hps.forEach(h => h.disconnect()); lp.disconnect(); hps = []; lp = null; }
     stream = null; src = null; analyser = null; running = false;
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     $('cover').hidden = false; $('start').textContent = 'Start tuning';
@@ -434,6 +462,7 @@
   const PLUCK_MS = 60;        // ...or this long when it came with a fresh pluck
   let env = 0, pluckAt = 0;   // slow loudness envelope; time of the last sudden rise
   let lastF = 0;              // held pitch (Hz) of the note ringing now
+  let noteAt = 0, lockClar = 0; // when it was first heard, and how clearly
   let jumpF = 0, jumpSince = 0;
   const gate = () => 0.02 * Math.pow(0.035, S.sens / 100);   // 0..100 -> 0.02 .. 0.0007
 
@@ -460,11 +489,12 @@
     // a pluck: loudness jumps well above where it was a moment ago
     if (rms >= gate() * 2 && rms > env * 1.8) pluckAt = now;
     env = env ? env + 0.15 * (rms - env) : rms;
-    let f = null;
+    let f = null, clar = 0;
     if (rms >= gate()) {
-      const r = detect(half, actx.sampleRate / 2, 60, 1000);
+      const pr = pitchRange();
+      const r = detect(half, actx.sampleRate / 2, pr.fMin, pr.fMax);
       // a note already ringing is followed down to a fainter, less clear signal
-      if (r && r.clarity >= (lastF ? 0.6 : 0.78)) f = r.freq;
+      if (r && r.clarity >= (lastF ? 0.6 : 0.78)) { f = r.freq; clar = r.clarity; }
     }
     if (f == null) {
       if (heardAt && now - heardAt > NOTE_GAP) endNote(now); else hold(now);
@@ -473,7 +503,11 @@
     if (lastF) {
       // overtones: an octave (or octave and a fifth) above or below the held note is the same string
       let d = 1200 * Math.log2(f / lastF);
-      for (const [k, div] of [[1200, 2], [-1200, 0.5], [1902, 3], [2400, 4]]) {
+      // ...except at the very start of a pluck: the thump of the guitar body (around
+      // 100 Hz) can be heard for a moment before the string. If a much clearer pitch
+      // follows within 0.4s, that's the real note, not an overtone of the thump.
+      const early = now - noteAt < 400 && clar >= 0.95 && clar - lockClar >= 0.04;
+      if (!early) for (const [k, div] of [[1200, 2], [-1200, 0.5], [1902, 3], [2400, 4]]) {
         if (Math.abs(d - k) < 60) { f /= div; d -= k; break; }
       }
       if (Math.abs(d) > 150) {
@@ -506,6 +540,7 @@
     }
     // the chosen string heard an octave up (Auto off, low E) is still that string
     if (!lastF && Math.abs(1200 * Math.log2(fm / (2 * hzOf(tg[sel])))) < 60) { fm /= 2; for (let k = 0; k < recent.length; k++) recent[k] /= 2; }
+    if (!lastF) { noteAt = now; lockClar = clar; }
     lastF = fm;
     const c = 1200 * Math.log2(fm / hzOf(tg[sel]));
     cents = cents == null || Math.abs(c - cents) > 40 ? c : cents + 0.35 * (c - cents);
